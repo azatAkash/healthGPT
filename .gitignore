@@ -256,4 +256,16 @@ cython_debug/
 .idea/
 
 .DS_Store/
-**/.DS_Store
+**/.DS_Storeimages/
+*.jpeg
+*.jpg
+*.png
+*.bin
+*.safetensors
+*.pth
+*.ckpt
+Phi-3-mini-4k-instruct/
+clip-vit-large-patch14-336/
+HealthGPT-M3/
+__pycache__/
+*.pyc

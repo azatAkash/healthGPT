@@ -1,7 +1,7 @@
 import os, sys
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 
-import copy
+import copy, re
 from dataclasses import dataclass, field
 import json
 import logging
@@ -12,7 +12,6 @@ import transformers
 import tokenizers
 from llava.constants import IGNORE_INDEX, IMAGE_TOKEN_INDEX, DEFAULT_IMAGE_TOKEN, DEFAULT_IM_START_TOKEN, DEFAULT_IM_END_TOKEN
 from torch.utils.data import Dataset
-
 from llava import conversation as conversation_lib
 from llava.model import *
 from llava.mm_utils import tokenizer_image_token
@@ -23,6 +22,11 @@ import argparse
 from packaging import version
 IS_TOKENIZER_GREATER_THAN_0_14 = version.parse(tokenizers.__version__) >= version.parse('0.14')
 from utils import find_all_linear_names, add_special_tokens_and_resize_model, load_weights, expand2square
+
+import platform
+DEVICE = "cpu"
+
+print(f"Using device: {DEVICE}")
 
 def infer():
     parser = argparse.ArgumentParser()
@@ -44,12 +48,10 @@ def infer():
     parser.add_argument('--temperature', type=float, default=0.0)
     parser.add_argument('--top_p', type=float, default=None)
     parser.add_argument('--num_beams', type=int, default=1)
-    parser.add_argument('--max_new_tokens', type=int, default=1024)
-    
-    
+    parser.add_argument('--max_new_tokens', type=int, default=1100)
+    parser.add_argument('--save_path', type=str, default='./example.jpg')
 
     args = parser.parse_args()
-
     model_dtype = torch.float32 if args.dtype == 'FP32' else (torch.float16 if args.dtype == 'FP16' else torch.bfloat16)
 
     model = LlavaPhiForCausalLM.from_pretrained(
@@ -78,17 +80,18 @@ def infer():
     num_new_tokens = add_special_tokens_and_resize_model(tokenizer, model, args.vq_idx_nums)
     print(f"Number of new tokens added for unified task: {num_new_tokens}")
 
-    from utils import com_vision_args
-    com_vision_args.model_name_or_path = args.model_name_or_path
-    com_vision_args.vision_tower = args.vit_path
-    com_vision_args.version = args.instruct_template
+    from utils import gen_vision_args
+    gen_vision_args.model_name_or_path = args.model_name_or_path
+    gen_vision_args.vision_tower = args.vit_path
+    gen_vision_args.version = args.instruct_template
 
-    model.get_model().initialize_vision_modules(model_args=com_vision_args)
+    model.get_model().initialize_vision_modules(model_args=gen_vision_args)
     model.get_vision_tower().to(dtype=model_dtype)
-
-    model = load_weights(model, args.hlora_path)
+    model = load_weights(model, args.hlora_path, args.fusion_layer_path)
     model.eval()
-    model.to(model_dtype).cuda()
+    model.to(model_dtype).to(DEVICE)
+
+    from taming_transformers.idx2img import idx2img
 
     question = args.question
     img_path = args.img_path
@@ -101,28 +104,29 @@ def infer():
     conv.append_message(conv.roles[0], qs)
     conv.append_message(conv.roles[1], None)
     prompt = conv.get_prompt()
-    input_ids = tokenizer_image_token(prompt, tokenizer, IMAGE_TOKEN_INDEX, return_tensors='pt').cuda().unsqueeze_(0)
+    input_ids = tokenizer_image_token(prompt, tokenizer, IMAGE_TOKEN_INDEX, return_tensors='pt').to(DEVICE).unsqueeze_(0)
     if img_path:
         image = Image.open(img_path).convert('RGB')
         image = expand2square(image, tuple(int(x*255) for x in model.get_vision_tower().image_processor.image_mean))
         image_tensor = model.get_vision_tower().image_processor.preprocess(image, return_tensors='pt')['pixel_values'][0].unsqueeze_(0)
     with torch.inference_mode():
         output_ids = model.base_model.model.generate(
-        input_ids,
-        images=image_tensor.to(dtype=model_dtype, device='cuda', non_blocking=True) if img_path else None,
-        image_sizes=image.size if img_path else None,
-        do_sample=args.do_sample,
-        temperature=args.temperature,
-        top_p=args.top_p,
-        num_beams=args.num_beams,
-        max_new_tokens=args.max_new_tokens,
-        use_cache=True)
+            input_ids,
+            images=image_tensor.to(dtype=model_dtype, device=DEVICE, non_blocking=True) if img_path else None,
+            image_sizes=image.size if img_path else None,
+            do_sample=args.do_sample,
+            temperature=args.temperature,
+            top_p=args.top_p,
+            num_beams=args.num_beams,
+            max_new_tokens=args.max_new_tokens,
+            use_cache=True)
+
+    response = tokenizer.decode(output_ids[0], skip_special_tokens=True)
     
-    response = tokenizer.decode(output_ids[0], skip_special_tokens=True)[:-8]
+    if '<start_index>' in response:
+        response = response.split('<start_index>')[-1].strip()
     print(f'Q: {question}')
     print(f'HealthGPT: {response}')
 
-
 if __name__ == "__main__":
-
     infer()

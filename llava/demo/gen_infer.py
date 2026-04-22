@@ -24,7 +24,9 @@ from packaging import version
 IS_TOKENIZER_GREATER_THAN_0_14 = version.parse(tokenizers.__version__) >= version.parse('0.14')
 from utils import find_all_linear_names, add_special_tokens_and_resize_model, load_weights, expand2square
 
-
+import platform
+DEVICE = "mps" if (platform.system() == "Darwin" and torch.backends.mps.is_available()) else ("cuda" if torch.cuda.is_available() else "cpu")
+print(f"Using device: {DEVICE}")
 
 def infer():
     parser = argparse.ArgumentParser()
@@ -48,7 +50,6 @@ def infer():
     parser.add_argument('--num_beams', type=int, default=1)
     parser.add_argument('--max_new_tokens', type=int, default=1100)
     parser.add_argument('--save_path', type=str, default='./example.jpg')
-    
 
     args = parser.parse_args()
 
@@ -90,7 +91,7 @@ def infer():
 
     model = load_weights(model, args.hlora_path, args.fusion_layer_path)
     model.eval()
-    model.to(model_dtype).cuda()
+    model.to(model_dtype).to(DEVICE)  # ← works on Mac (MPS), Linux (CUDA), or CPU
 
     from taming_transformers.idx2img import idx2img
 
@@ -105,30 +106,35 @@ def infer():
     conv.append_message(conv.roles[0], qs)
     conv.append_message(conv.roles[1], None)
     prompt = conv.get_prompt() + '<start_index>'
-    input_ids = tokenizer_image_token(prompt, tokenizer, IMAGE_TOKEN_INDEX, return_tensors='pt').cuda().unsqueeze_(0)
+
+    # ← Fix 1: .cuda() → .to(DEVICE)
+    input_ids = tokenizer_image_token(prompt, tokenizer, IMAGE_TOKEN_INDEX, return_tensors='pt').to(DEVICE).unsqueeze_(0)
+
     if img_path:
         image = Image.open(img_path).convert('RGB')
         image = expand2square(image, tuple(int(x*255) for x in model.get_vision_tower().image_processor.image_mean))
         image_tensor = model.get_vision_tower().image_processor.preprocess(image, return_tensors='pt')['pixel_values'][0].unsqueeze_(0)
+
     with torch.inference_mode():
         output_ids = model.base_model.model.generate(
-        input_ids,
-        images=image_tensor.to(dtype=model_dtype, device='cuda', non_blocking=True) if img_path else None,
-        image_sizes=image.size if img_path else None,
-        do_sample=args.do_sample,
-        temperature=args.temperature,
-        top_p=args.top_p,
-        num_beams=args.num_beams,
-        max_new_tokens=args.max_new_tokens,
-        use_cache=True)
-    
+            input_ids,
+            # ← Fix 2: device='cuda' → device=DEVICE
+            images=image_tensor.to(dtype=model_dtype, device=DEVICE, non_blocking=True) if img_path else None,
+            image_sizes=image.size if img_path else None,
+            do_sample=args.do_sample,
+            temperature=args.temperature,
+            top_p=args.top_p,
+            num_beams=args.num_beams,
+            max_new_tokens=args.max_new_tokens,
+            use_cache=True)
+
     response = [int(idx) for idx in re.findall(r'\d+', tokenizer.decode(output_ids[0])[:-8])]
     print(f'Q: {question}')
     print(f'HealthGPT: {response}')
-    idx2img(torch.tensor(response).cuda(), args.save_path)
 
+    # ← Fix 3: .cuda() → .to(DEVICE)
+    idx2img(torch.tensor(response).to(DEVICE), args.save_path)
 
 
 if __name__ == "__main__":
-
     infer()
